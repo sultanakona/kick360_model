@@ -4,21 +4,20 @@ import shutil
 import os
 import numpy as np
 import time
-import gc
 from ultralytics import YOLO
 import supervision as sv
 from engine import SoccerAnalytics
 from contextlib import asynccontextmanager
 
 # =========================
-# CONFIG
+# CONFIG (VERY IMPORTANT)
 # =========================
-PROCESS_SECONDS = 5      # only process first 5 seconds
-MAX_FRAMES = 5           # max frames to process
-MAX_PROCESS_TIME = 6     # safety timeout
+MAX_VIDEO_DURATION = 6   # seconds
+MAX_PROCESS_TIME = 8     # seconds
+MAX_FRAMES = 12          # total frames to process
 
 # =========================
-# MODEL LOAD
+# LOAD MODEL (SAFE)
 # =========================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -26,10 +25,11 @@ async def lifespan(app: FastAPI):
     app.state.model = YOLO("yolov8n.pt")
     print("✅ Model loaded!")
     yield
+    print("🛑 Shutting down...")
 
 app = FastAPI(
-    title="Kick 360 Backend (Smart Processing)",
-    version="4.0.0",
+    title="Kick 360 Backend (Render Optimized)",
+    version="2.0.0",
     lifespan=lifespan
 )
 
@@ -37,11 +37,15 @@ tracker = sv.ByteTrack()
 analytics = SoccerAnalytics()
 
 # =========================
-# HEALTH
+# HEALTH CHECK
 # =========================
 @app.get("/")
 async def health_check():
-    return {"status": "online", "message": "Smart backend running"}
+    return {
+        "status": "online",
+        "message": "Kick 360 backend running (optimized)",
+        "docs": "/docs"
+    }
 
 # =========================
 # CLEANUP
@@ -51,7 +55,7 @@ def remove_file(path: str):
         os.remove(path)
 
 # =========================
-# ANALYZE
+# MAIN ANALYSIS
 # =========================
 @app.post("/analyze/")
 async def analyze_video(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
@@ -63,6 +67,7 @@ async def analyze_video(background_tasks: BackgroundTasks, file: UploadFile = Fi
 
     file_path = os.path.join(upload_dir, file.filename)
 
+    # Save file
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
@@ -71,16 +76,25 @@ async def analyze_video(background_tasks: BackgroundTasks, file: UploadFile = Fi
     fps = cap.get(cv2.CAP_PROP_FPS)
     frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
 
-    duration_seconds = frame_count / fps if fps > 0 else 0
+    duration_seconds = round(frame_count / fps, 2) if fps > 0 else 0
+
+    # =========================
+    # 🚨 LIMIT VIDEO LENGTH
+    # =========================
+    if duration_seconds > MAX_VIDEO_DURATION:
+        cap.release()
+        background_tasks.add_task(remove_file, file_path)
+        return {
+            "status": "error",
+            "message": f"Video too long. Max allowed is {MAX_VIDEO_DURATION} seconds."
+        }
 
     final_output = {}
 
     # =========================
-    # 🎯 PROCESS ONLY FIRST N SECONDS
+    # FRAME SAMPLING (IMPORTANT)
     # =========================
-    max_frames_to_read = int(fps * PROCESS_SECONDS)
-
-    frame_interval = max(1, int(max_frames_to_read / MAX_FRAMES))
+    frame_interval = max(1, int(frame_count / MAX_FRAMES))
 
     frame_index = 0
     processed_frames = 0
@@ -92,12 +106,9 @@ async def analyze_video(background_tasks: BackgroundTasks, file: UploadFile = Fi
         if not ret:
             break
 
-        # stop after N seconds
-        if frame_index >= max_frames_to_read:
-            break
-
-        # time safety
+        # ⏱ TIME LIMIT (prevents 502)
         if time.time() - start_time > MAX_PROCESS_TIME:
+            print("⏹ Time limit reached, stopping early")
             break
 
         if frame_index % frame_interval != 0:
@@ -107,11 +118,15 @@ async def analyze_video(background_tasks: BackgroundTasks, file: UploadFile = Fi
         frame_index += 1
         processed_frames += 1
 
-        # 🔻 downscale
-        frame = cv2.resize(frame, (192, 108))
+        # =========================
+        # 🔥 REDUCE VIDEO QUALITY
+        # =========================
+        frame = cv2.resize(frame, (256, 144))
 
-        # 🔻 light inference
-        results = model(frame, verbose=False, conf=0.6, imgsz=192)[0]
+        # =========================
+        # LIGHT YOLO
+        # =========================
+        results = model(frame, verbose=False, conf=0.5, imgsz=256)[0]
         detections = sv.Detections.from_ultralytics(results)
 
         player_detections = tracker.update_with_detections(
@@ -132,11 +147,15 @@ async def analyze_video(background_tasks: BackgroundTasks, file: UploadFile = Fi
     cap.release()
     background_tasks.add_task(remove_file, file_path)
 
-    gc.collect()
-
+    # =========================
+    # RESPONSE (LIGHTWEIGHT)
+    # =========================
     return {
         "status": "success",
-        "video_duration": round(duration_seconds, 2),
-        "processed_seconds": PROCESS_SECONDS,
-        "players_detected": len(final_output)
+        "video_info": {
+            "duration_sec": duration_seconds,
+            "processed_frames": processed_frames
+        },
+        "players_detected": len(final_output),
+        "analysis": final_output
     }
